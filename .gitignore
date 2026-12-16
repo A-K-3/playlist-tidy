@@ -1,0 +1,29 @@
+# Credentials and personal data — NEVER commit these.
+# (playlist-tidy stores them in your user config folder, not here; this is a safety net
+#  in case PLAYLIST_TIDY_HOME points inside the repo or files from older versions are copied in.)
+config.json
+token.json
+.token.json
+*.token.json
+.env
+cache/
+reports/
+backups/
+informes/
+copias/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+.pytest_cache/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db

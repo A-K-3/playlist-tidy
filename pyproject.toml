@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "playlist-tidy"
+version = "1.0.0"
+description = "Merge your Spotify playlists and Liked Songs into one, without duplicates or unavailable tracks."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { file = "LICENSE" }
+dependencies = []
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Environment :: Console",
+    "Topic :: Multimedia :: Sound/Audio",
+]
+
+[project.scripts]
+playlist-tidy = "playlist_tidy:cli"
+
+[tool.setuptools]
+py-modules = ["playlist_tidy"]

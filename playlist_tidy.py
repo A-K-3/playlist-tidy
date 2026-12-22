@@ -637,11 +637,12 @@ def merge_sources(playlists: list[dict], me_id: str, dest: dict | None, args) ->
 # --------------------------------------------------------------------------- #
 #  Writing
 # --------------------------------------------------------------------------- #
-def add_all(api: Spotify, pid: str, uris: list[str], label: str) -> str | None:
+def add_all(api: Spotify, pid: str, uris: list[str], label: str, done: int = 0) -> str | None:
     snapshot = None
+    total = done + len(uris)
     for i in range(0, len(uris), 100):
         snapshot = api.request("POST", f"/playlists/{pid}/items", body={"uris": uris[i:i + 100]}).get("snapshot_id")
-        print(f"\r  {label}: {min(i + 100, len(uris))}/{len(uris)}", end="", flush=True)
+        print(f"\r  {label}: {done + min(i + 100, len(uris))}/{total}", end="", flush=True)
     if uris:
         print()
     return snapshot
@@ -649,7 +650,7 @@ def add_all(api: Spotify, pid: str, uris: list[str], label: str) -> str | None:
 
 def overwrite(api: Spotify, pid: str, uris: list[str], label: str) -> str | None:
     snapshot = api.request("PUT", f"/playlists/{pid}/items", body={"uris": uris[:100]}).get("snapshot_id")
-    return add_all(api, pid, uris[100:], label) or snapshot
+    return add_all(api, pid, uris[100:], label, done=len(uris[:100])) or snapshot
 
 
 def write_new(api: Spotify, name: str, uris: list[str], description: str) -> None:

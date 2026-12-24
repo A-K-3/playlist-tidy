@@ -115,6 +115,12 @@ class FakeApi:
             p["items"] = objs if method == "PUT" else p["items"] + objs
             p["snap"] += 1
             return {"snapshot_id": f"s{p['snap']}"}
+        if method == "DELETE" and path.endswith("/items"):
+            p = self.pl[pid]
+            gone = {x["uri"] for x in body["items"]}
+            p["items"] = [o for o in p["items"] if o["uri"] not in gone]
+            p["snap"] += 1
+            return {"snapshot_id": f"s{p['snap']}"}
         raise AssertionError(f"unexpected call {method} {path}")
 
     def paginate(self, path, params):
@@ -131,7 +137,8 @@ class FakeApi:
 
 def args(**kw):
     d = dict(duplicates="recording", no_replace=True, apply=False, name=None, overwrite=False, no_cache=False,
-             merge=False, check=False, dest="All", exclude=None, no_liked=False, playlist=None)
+             merge=False, check=False, dest="All", exclude=None, no_liked=False, playlist=None,
+             recheck_unavailable=False)
     d.update(kw)
     return types.SimpleNamespace(**d)
 
@@ -167,6 +174,24 @@ def test_full_flow():
     api.pl[ROCK]["snap"] += 1
     out = run(P.run_merge, api, args(apply=True))
     assert "Adding 1" in out and api.pl[DEST]["items"][-1]["uri"] == "u:new", out
+
+    # A track goes grey: it is removed in place (DELETE, no PUT), the rest keep their position.
+    api.calls.clear()
+    api.pl[ROCK]["items"][1]["is_playable"] = False
+    api.pl[ROCK]["snap"] += 1
+    out = run(P.run_merge, api, args(apply=True))
+    assert [o["uri"] for o in api.pl[DEST]["items"]] == ["u:l1", "u:a1", "u:dup", "u:new"], out
+    assert ("DELETE", f"/playlists/{DEST}/items") in api.calls and not any(m == "PUT" for m, _ in api.calls)
+    history = (P.REPORTS_DIR / "All_history.csv").read_text(encoding="utf-8-sig")
+    assert ",added," in history and ",removed,R2," in history, history
+
+    # Spotify says it's playable again: it stays out until --recheck-unavailable.
+    api.pl[ROCK]["items"][1]["is_playable"] = True
+    api.pl[ROCK]["snap"] += 1
+    out = run(P.run_merge, api, args(apply=True))
+    assert "Nothing to change" in out, out
+    out = run(P.run_merge, api, args(apply=True, recheck_unavailable=True))
+    assert "Adding 1" in out and api.pl[DEST]["items"][-1]["uri"] == "u:a2", out
 
     out = run(P.run_check, api, args(check=True))
     assert "0  MISSING" in out and "greyed out" in out, out

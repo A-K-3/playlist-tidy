@@ -11,7 +11,7 @@ Modes:
   <playlist>         clean one playlist (or "liked") -> "<name> (tidy)"
   --merge            all your playlists + Liked Songs -> one playlist (default "All")
   --check            verify that every track from your playlists is in the destination
-  --restore BACKUP   undo an --overwrite
+  --restore BACKUP   undo a change (a backup is saved before anything is removed)
 
 Dry run by default: nothing is changed and a CSV report is written. Use --apply to make changes.
 
@@ -453,6 +453,10 @@ class JsonCache:
         write_private(self.path, json.dumps(self.data, ensure_ascii=False))
 
 
+# Availability can change without the playlist changing: re-read each playlist at least this often.
+CACHE_MAX_AGE = 7 * 24 * 3600
+
+
 class PlaylistCache(JsonCache):
     """Entries of each playlist, stored by snapshot_id (the playlist's «version»)."""
 
@@ -461,14 +465,45 @@ class PlaylistCache(JsonCache):
 
     def get(self, pid: str, snapshot: str | None):
         c = self.data.get(pid)
-        if self.enabled and snapshot and c and c["snapshot"] == snapshot:
+        fresh = c and time.time() - c.get("read_at", 0) < CACHE_MAX_AGE
+        if self.enabled and snapshot and fresh and c["snapshot"] == snapshot:
             return [Entry(**d) for d in c["entries"]], c["gone"], c["rows"]
         return None
 
     def put(self, pid: str, snapshot: str | None, entries: list[Entry], gone: int, rows: int) -> None:
         if snapshot:
             self.data[pid] = {"snapshot": snapshot, "entries": [asdict(e) for e in entries],
-                              "gone": gone, "rows": rows}
+                              "gone": gone, "rows": rows, "read_at": time.time()}
+
+
+class UnavailableMemory(JsonCache):
+    """Tracks seen greyed out at least once. Spotify's API sometimes reports a track as playable again
+    while the app still greys it out, so once seen greyed out a track stays out until --recheck-unavailable."""
+
+    REASON = "greyed out in an earlier run (use --recheck-unavailable to trust Spotify again)"
+
+    def __init__(self, recheck: bool = False):
+        super().__init__("unavailable.json")
+        self.recheck = recheck
+
+    def apply(self, entries: list[Entry]) -> list[Entry]:
+        greyed_now = {e.uri for e in entries if e.playable is False and not e.local}
+        for e in entries:
+            if e.uri in greyed_now:
+                self.data.setdefault(e.uri, {"since": f"{datetime.now():%Y-%m-%d}", "track": f"{e.name} — {e.artist_str}"})
+        out = []
+        for e in entries:
+            if e.local or e.playable is False:
+                pass
+            elif e.uri in greyed_now and not self.recheck:
+                e = replace_dc(e, playable=False, reason="greyed out in another of your playlists")
+            elif e.uri in self.data:
+                if self.recheck:
+                    del self.data[e.uri]
+                else:
+                    e = replace_dc(e, playable=False, reason=self.REASON)
+            out.append(e)
+        return out
 
 
 # --------------------------------------------------------------------------- #
@@ -648,7 +683,17 @@ def add_all(api: Spotify, pid: str, uris: list[str], label: str, done: int = 0) 
     return snapshot
 
 
+def remove_all(api: Spotify, pid: str, uris: list[str]) -> str | None:
+    """Removes every occurrence of each URI. The other tracks keep their «date added»."""
+    snapshot = None
+    for i in range(0, len(uris), 100):
+        body = {"items": [{"uri": u} for u in uris[i:i + 100]]}
+        snapshot = api.request("DELETE", f"/playlists/{pid}/items", body=body).get("snapshot_id")
+    return snapshot
+
+
 def overwrite(api: Spotify, pid: str, uris: list[str], label: str) -> str | None:
+    """Replaces the whole playlist (only for --restore): every track gets today's «date added»."""
     snapshot = api.request("PUT", f"/playlists/{pid}/items", body={"uris": uris[:100]}).get("snapshot_id")
     return add_all(api, pid, uris[100:], label, done=len(uris[:100])) or snapshot
 
@@ -673,6 +718,22 @@ def save_report(name: str, rows: list[dict]) -> Path:
     with path.open("w", newline="", encoding="utf-8-sig") as f:  # utf-8-sig: opens correctly in Excel
         w = csv.DictWriter(f, fieldnames=REPORT_COLS)
         w.writeheader()
+        w.writerows(rows)
+    return path
+
+
+HISTORY_COLS = ["date", "action", "track", "artists", "album", "source", "uri"]
+
+
+def append_history(name: str, rows: list[dict]) -> Path:
+    """One CSV per destination with every track ever added to or removed from it, newest last."""
+    path = REPORTS_DIR / f"{safe_filename(name)}_history.csv"
+    new = not path.exists()
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    with path.open("a", newline="", encoding="utf-8-sig" if new else "utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=HISTORY_COLS)
+        if new:
+            w.writeheader()
         w.writerows(rows)
     return path
 
@@ -709,6 +770,9 @@ def sync(api: Spotify, cache: PlaylistCache, args, title: str, sources: list[Sou
          dest: dict | None, new_name: str, desc: str) -> None:
     """dest: existing playlist to update (must be one of the sources), or None to create `new_name`."""
     entries, gone, parts = collect(api, cache, sources)
+    memory = UnavailableMemory(args.recheck_unavailable)
+    entries = memory.apply(entries)
+    memory.save()
     finder = None if args.no_replace else ReplacementFinder(api)
     if finder and any(e.playable is False for e in entries):
         print("\nLooking for playable versions of greyed-out tracks…")
@@ -724,15 +788,27 @@ def sync(api: Spotify, cache: PlaylistCache, args, title: str, sources: list[Sou
     base = parts.get(dest["id"]) if dest else (parts.get(sources[0].pid) if len(sources) == 1 else None)
     base_entries, base_gone = base or ([], 0)
     current = [e.uri for e in base_entries if not e.local]
-    if base and uris == current and not base_gone:
+    # Edit in place: remove what goes, append what's new. Tracks that stay keep their «date added».
+    # A URI that appears more than once is removed (all copies) and added back once at the end.
+    counts = Counter(current)
+    keep_set = set(uris)
+    drop = [u for u in counts if u not in keep_set or counts[u] > 1]
+    drop_set = set(drop)
+    kept = [u for u in current if u not in drop_set]
+    kept_set = set(kept)
+    add = [u for u in uris if u not in kept_set]
+    if base and not drop and not add:
         print("\nNothing to change. ✔")
+        if base_gone:
+            print(f"  ({base_gone} empty slots of tracks deleted from Spotify can't be removed through the API.)")
         return
     if dest and len(uris) > PLAYLIST_MAX:
         sys.exit(f"\nThe result has {len(uris)} tracks and a playlist holds about {PLAYLIST_MAX}. "
                  "Leave some playlists out with --exclude or use --no-liked.")
     if not args.apply:
+        change = f" (removing {len(drop)}, adding {len(add)})" if dest else ""
         print(f"\nThis was a DRY RUN: nothing was changed. "
-              f"«{dest['name'] if dest else new_name}» would end up with {len(uris)} tracks.")
+              f"«{dest['name'] if dest else new_name}» would end up with {len(uris)} tracks{change}.")
         print("To do it for real, run the same command with --apply")
         return
 
@@ -740,20 +816,33 @@ def sync(api: Spotify, cache: PlaylistCache, args, title: str, sources: list[Sou
         print(f"\nCreating «{new_name}»…")
         write_new(api, new_name, uris, desc)
         return
-    if uris[:len(current)] == current and not base_gone:
-        print(f"\nAdding {len(uris) - len(current)} new tracks to «{dest['name']}»…")
-        snapshot = add_all(api, dest["id"], uris[len(current):], dest["name"])
-    else:
-        if any(e.local for e in base_entries):
-            sys.exit(f"«{dest['name']}» contains local files and the API cannot add them back: "
-                     "they would be lost. Remove them or create a new playlist.")
+    snapshot, backup = None, None
+    if drop:
         backup = save_backup(dest["id"], dest["name"], current)
         print(f"\nBackup of «{dest['name']}» saved to:\n  {backup}")
-        print(f"Rewriting «{dest['name']}» with {len(uris)} tracks…")
-        snapshot = overwrite(api, dest["id"], uris, dest["name"])
+        print(f"Removing {len(drop)} tracks from «{dest['name']}»…")
+        snapshot = remove_all(api, dest["id"], drop)
+    if add:
+        print(f"\nAdding {len(add)} new tracks to «{dest['name']}»…")
+        snapshot = add_all(api, dest["id"], add, dest["name"]) or snapshot
+    if backup:
         print(f"To undo: {APP_NAME} --restore \"{backup}\"")
+
+    now = f"{datetime.now():%Y-%m-%d %H:%M}"
+    by_uri = {e.uri: e for e in base_entries + a.final}
+    readded = {u for u in drop if u in keep_set}
+    history = [{"date": now, "action": "removed", "track": e.name, "artists": e.artist_str, "album": e.album,
+                "source": "", "uri": u} for u in drop if u not in readded for e in [by_uri[u]]]
+    history += [{"date": now, "action": "added", "track": e.name, "artists": e.artist_str, "album": e.album,
+                 "source": e.source, "uri": u} for u in add if u not in readded for e in [by_uri[u]]]
+    if history:
+        print(f"History of «{dest['name']}» (every track added/removed, with dates):\n"
+              f"  {append_history(dest['name'], history)}")
+
     # What we just wrote is the destination's new version: no need to read it next time.
-    cache.put(dest["id"], snapshot, [replace_dc(e, pos=i, source="") for i, e in enumerate(a.final)], 0, len(uris))
+    final = [replace_dc(by_uri[u], pos=i, source="") for i, u in enumerate(kept + add)]
+    local = [e for e in base_entries if e.local]
+    cache.put(dest["id"], snapshot, local + final, base_gone, len(local) + len(final) + base_gone)
     print(f"✔ Done: {(dest.get('external_urls') or {}).get('spotify', '')}")
 
 
@@ -792,9 +881,12 @@ def run_check(api: Spotify, cache: PlaylistCache, args, me_id: str, playlists: l
     """Check that every track in your playlists and Liked Songs is in the destination (or why not)."""
     dest = find_playlist(playlists, args.dest, owner=me_id)
     sources, _ = merge_sources(playlists, me_id, dest, args)
-    entries, _, _ = collect(api, cache, sources[1:])  # everything except the destination itself
+    memory = UnavailableMemory(args.recheck_unavailable)
+    entries = memory.apply(collect(api, cache, sources[1:])[0])  # everything except the destination itself
     print(f"Reading «{dest['name']}» as it is on Spotify right now…")
     dest_entries, dest_gone, _, _ = read_source(api, PlaylistCache(enabled=False), Source(dest["name"], dest["id"]))
+    dest_entries = memory.apply(dest_entries)
+    memory.save()
 
     # Destination entries go first: a source track that «duplicates» one of them is already there.
     in_dest = {id(e) for e in dest_entries}
@@ -861,6 +953,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="With --apply: rewrite the same playlist instead of creating one (backs it up first).")
     ap.add_argument("--restore", metavar="BACKUP.json", help="Restore a playlist from a backup.")
     ap.add_argument("--no-cache", action="store_true", help="Read everything from Spotify again even if unchanged.")
+    ap.add_argument("--recheck-unavailable", action="store_true",
+                    help="Forget which tracks were greyed out in earlier runs and trust what Spotify says now.")
     g = ap.add_argument_group("merge (all your playlists + Liked Songs -> one)")
     g.add_argument("--merge", action="store_true", help="Merge everything into the --dest playlist.")
     g.add_argument("--check", action="store_true", help="Check that every track from your playlists is in --dest.")

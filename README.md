@@ -7,9 +7,15 @@ it is swapped in instead of dropped.
 - **Smart duplicates**: catches the same track, *and* the same recording released on another
   album / single / compilation (via ISRC). Optional fuzzy mode for remasters.
 - **Safe by default**: every run is a dry run with a CSV report until you add `--apply`.
-  Rewrites back up the playlist first and can be undone with `--restore`.
-- **Incremental**: re-run it any time; it only adds what's new. Unchanged playlists are cached
-  locally, so repeated runs cost almost no API requests.
+  Before removing anything it backs up the playlist, and `--restore` undoes it.
+- **Incremental**: re-run it any time. It edits the playlist in place: it removes only what has to
+  go and appends what's new, so every other track keeps its "date added" (sort by date to see
+  what's new). Unchanged playlists are cached locally, so repeated runs cost few API requests.
+- **History**: every track added to or removed from a playlist is logged with the date in
+  `reports/<playlist>_history.csv`.
+- **Remembers greyed-out tracks**: Spotify's API sometimes reports a track as playable while the
+  app still greys it out. Once a track has been seen greyed out it stays out until you run with
+  `--recheck-unavailable`.
 - **Verifiable**: `--check` tells you, for every track in your playlists, whether it made it in
   (or why not).
 - **Zero dependencies**: a single Python file, standard library only.
@@ -50,9 +56,9 @@ playlist-tidy --check
 
 # Clean a single playlist -> creates "<name> (tidy)"
 playlist-tidy "Road trip" --apply
-# ...or rewrite it in place (a backup is saved first)
+# ...or clean it in place (a backup is saved first)
 playlist-tidy "Road trip" --apply --overwrite
-# Undo a rewrite
+# Undo a change
 playlist-tidy --restore path/to/backup.json
 ```
 
@@ -71,7 +77,8 @@ Instead of a name you can pass a playlist **link** or ID. Use `liked` for Liked 
 | `--exclude A B` | Your playlists to leave out of the merge. |
 | `--no-liked` | Don't include Liked Songs. |
 | `--name NAME` | Name of the new playlist when cleaning a single one. |
-| `--no-cache` | Read everything from Spotify again. |
+| `--no-cache` | Read everything from Spotify again (otherwise each playlist is re-read when it changes or after 7 days). |
+| `--recheck-unavailable` | Forget which tracks were greyed out in earlier runs and trust what Spotify says now. |
 | `--port N` | Local port for the login redirect (must match your app's Redirect URI). |
 
 ## Where your data lives
@@ -92,7 +99,8 @@ Override with the `PLAYLIST_TIDY_HOME` environment variable. Nothing is sent any
 - A playlist holds about **10,000 tracks**; larger results are split into "(1)", "(2)", …
 - **Rate limits**: personal apps have a low daily quota. If it's exceeded Spotify blocks the app
   for hours; the tool stops and tells you how long. The cache keeps later runs cheap.
-- Rewriting a playlist resets the "date added" of its tracks.
+- `--restore` rewrites the whole playlist, which resets the "date added" of its tracks.
+- Empty slots left by tracks Spotify deleted can't be removed through the API; remove them in the app.
 - Playlists created by the tool carry `[playlist-tidy]` in their description and are never merged again.
 
 ## License
